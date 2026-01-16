@@ -38,9 +38,9 @@ try:
     from browser_use.tools.registry.views import ActionModel
     from pydantic import ConfigDict
     ActionModel.model_config = ConfigDict(arbitrary_types_allowed=True, extra='allow')
-    logger.info("✅ Modified ActionModel.model_config to allow extra fields")
+    logger.info("✅ [配置] 已修改 ActionModel.model_config 以允许额外字段")
 except Exception as e:
-    logger.warning(f"⚠️ Failed to modify ActionModel config: {e}")
+    logger.warning(f"⚠️ [配置] 修改 ActionModel 配置失败: {e}")
 
 # Patch Agent.get_model_output 方法
 try:
@@ -55,7 +55,7 @@ try:
         # logger.info("🔧 _patched_get_model_output called")
 
         if hasattr(self, '_task_was_done') and self._task_was_done:
-            logger.info("🔧 Task was marked as done, stopping LLM interaction")
+            logger.info("🔧 [状态] 任务已标记为完成，停止 LLM 交互")
             raise KeyboardInterrupt("Task finished")
 
         kwargs = {'output_format': self.AgentOutput}
@@ -74,34 +74,56 @@ try:
                 break
             except asyncio.TimeoutError as te:
                 last_exception = te
-                logger.warning(f"⚠️ LLM invocation timed out (attempt {attempt+1}/{max_retries}): {te}")
+                logger.warning(f"⚠️ [LLM] 请求超时 (尝试 {attempt+1}/{max_retries}): {te}")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(0.5)  # 重试间隔0.5秒
             except Exception as e:
                 last_exception = e
-                logger.warning(f"⚠️ LLM invocation failed (attempt {attempt+1}/{max_retries}): {e}")
+                logger.warning(f"⚠️ [LLM] 请求失败 (尝试 {attempt+1}/{max_retries}): {e}")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(0.5)  # 重试间隔0.5秒
         else:
-            logger.error(f"❌ LLM invocation failed after {max_retries} attempts.")
+            logger.error(f"❌ [LLM] 在 {max_retries} 次尝试后仍然失败。")
             raise last_exception
 
         # 检查响应是否为空或无效
         if not response or not hasattr(response, 'content'):
-            error_msg = "LLM returned invalid response (no content attribute)"
+            error_msg = "[LLM] 返回了无效响应 (无 content 属性)"
             logger.error(f"❌ {error_msg}")
             raise ValueError(error_msg)
 
         # 检查content是否为空字符串
         content = response.content
         if not content or not isinstance(content, str) or not content.strip():
-            error_msg = "LLM returned empty content - possible API error or timeout"
+            error_msg = "[LLM] 返回内容为空 - 可能是 API 错误或超时"
             logger.error(f"❌ {error_msg}")
             raise ValueError(error_msg)
 
         try:
             if hasattr(response, 'content') and isinstance(response.content, str):
-                content_dict = json_module.loads(response.content)
+                logger.info(f"🔍 [LLM 原始响应]: {response.content}")
+                content = response.content.strip()
+                # 针对 Gemini 等模型可能返回非标准 JSON 的处理
+                # 情况1: 直接以 "thinking" 开头，缺少左大括号
+                if content.strip().startswith('"thinking"'):
+                    content = "{" + content.strip()
+                    if not content.endswith('}'):
+                        content += "}"
+                # 情况2: 包含说明文字，JSON 在中间或末尾
+                elif not content.strip().startswith('{'):
+                    # 寻找最后一个 { 到最后一个 } 的范围，通常 AI 会在最后输出 JSON
+                    match = re.search(r'(\{.*\})', content, re.DOTALL)
+                    if match:
+                        content = match.group(1)
+                
+                # 情况3: JSON 后面跟着多余的右大括号或其他垃圾字符
+                # 尝试逐段解析，直到找到最长的合法 JSON
+                if not content.strip().endswith('}'):
+                    last_brace = content.rfind('}')
+                    if last_brace != -1:
+                        content = content[:last_brace+1]
+
+                content_dict = json_module.loads(content)
                 
                 # 规范化 action 字典
                 if 'action' in content_dict:
@@ -128,14 +150,15 @@ try:
                         normalized_actions.append(normalized_action)
                     content_dict['action'] = normalized_actions
                 
-                parsed = AgentOutput.model_construct(
-                    thinking=content_dict.get('thinking'),
-                    evaluation_previous_goal=content_dict.get('evaluation_previous_goal'),
-                    memory=content_dict.get('memory'),
-                    next_goal=content_dict.get('next_goal'),
-                    action=[]
-                )
-                
+                # 彻底重写 parsed 的构造，确保符合 browser-use 0.1.x/0.10.x 的预期
+                # 如果 ActionModel 有变动，手动构造一个符合接口的对象
+                try:
+                    from browser_use.agent.message_manager.service import AgentOutput
+                except ImportError:
+                    # 如果导入失败，说明结构可能完全不同
+                    logger.error("❌ [错误] 无法从 browser_use 导入 AgentOutput")
+                    return await _original_get_model_output(self, input_messages)
+
                 class _ActionWrapper:
                     def __init__(self, action_dict):
                         self._action_dict = action_dict
@@ -146,26 +169,72 @@ try:
                             if isinstance(action_params, dict) and 'index' in action_params:
                                 return action_params['index']
                         return None
+                    def __getattr__(self, name):
+                        # 兼容某些代码直接访问属性 (例如 action.click)
+                        if name in self._action_dict:
+                            params = self._action_dict[name]
+                            # 构造一个符合 Pydantic 模型的对象，模拟 ActionModel
+                            from pydantic import BaseModel
+                            class DynamicParams(BaseModel):
+                                model_config = ConfigDict(extra='allow')
+                                def model_dump(self, **kwargs):
+                                    return params
+                            
+                            # 如果 params 是字典，返回模型对象；否则返回原值
+                            if isinstance(params, dict):
+                                obj = DynamicParams.model_validate(params)
+                                # 某些地方可能需要 .index
+                                for k, v in params.items():
+                                    setattr(obj, k, v)
+                                return obj
+                            return params
+                        raise AttributeError(f"Action has no attribute {name}")
 
                 action_list = []
                 for action_dict in content_dict.get('action', []):
                     action_list.append(_ActionWrapper(action_dict))
+
+                # 使用 model_construct 绕过验证，手动注入 action 属性
+                parsed = AgentOutput.model_construct(
+                    thinking=content_dict.get('thinking'),
+                    evaluation_previous_goal=content_dict.get('evaluation_previous_goal'),
+                    memory=content_dict.get('memory'),
+                    next_goal=content_dict.get('next_goal')
+                )
                 
+                # 核心修复: 必须确保 action 属性被正确赋值，且不为 None
                 object.__setattr__(parsed, 'action', action_list)
                 
-                if len(parsed.action) > self.settings.max_actions_per_step:
+                # 打印日志以便调试
+                logger.info(f"✅ [解析成功] 思考内容: {parsed.thinking}")
+                logger.info(f"✅ [找到动作]: {len(action_list)} 个")
+                for idx, act in enumerate(action_list):
+                    logger.info(f"   - 动作 {idx+1}: {act.model_dump()}")
+                
+                if hasattr(self, 'settings') and len(parsed.action) > self.settings.max_actions_per_step:
                     parsed.action = parsed.action[:self.settings.max_actions_per_step]
 
                 return parsed
         except Exception as e:
             # If our complex normalization fails, fall back to the original method
-            logger.warning(f"⚠️ Custom output normalization failed, falling back: {e}")
+            logger.warning(f"⚠️ [解析失败] 自定义输出规范化失败，尝试回退到原始方法: {e}")
+            # 在 fallback 之前尝试最后一次清理 response.content
+            try:
+                c = response.content.strip()
+                # 尝试提取最外层的大括号内容
+                m = re.search(r'(\{.*\})', c, re.DOTALL)
+                if m:
+                    response.content = m.group(1)
+                elif c.startswith('"thinking"'):
+                    response.content = "{" + c + "}"
+            except:
+                pass
             return await _original_get_model_output(self, input_messages)
     
     Agent.get_model_output = _patched_get_model_output
-    logger.info("✅ Successfully patched Agent.get_model_output")
+    logger.info("✅ [补丁] 成功修补 Agent.get_model_output")
 except Exception as e:
-    logger.error(f"❌ Failed to patch Agent.get_model_output: {e}")
+    logger.error(f"❌ [错误] 修补 Agent.get_model_output 失败: {e}")
 
 # Patch TokenCost
 try:
@@ -235,13 +304,17 @@ try:
                     if attempt < max_retries - 1:
                         await asyncio.sleep(0.5)  # 等待0.5秒
             else:
-                logger.error(f"❌ LLM ainvoke failed after {max_retries} attempts.")
+                logger.error(f"❌ [LLM] ainvoke 在 {max_retries} 次尝试后仍然失败。")
                 raise last_exception
 
             # Enhance response parsing
             import json as json_module
             clean_content = result.content.strip() if hasattr(result, 'content') else str(result).strip()
             
+            # 针对 Gemini 等模型可能返回非标准 JSON 的处理
+            if clean_content.startswith('"thinking"'):
+                clean_content = "{" + clean_content + "}"
+
             # Remove Markdown
             if '```' in clean_content:
                 match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', clean_content, re.DOTALL)
@@ -270,7 +343,17 @@ try:
                                 else: norm[subk] = subv
                             self._dict[k] = norm
                         else: self._dict[k] = v
-                    for k, v in self._dict.items(): setattr(self, k, v)
+                    for k, v in self._dict.items():
+                        setattr(self, k, v)
+                        # 模拟 ActionModel 内部结构，例如 action.click.index
+                        if isinstance(v, dict):
+                            from pydantic import BaseModel
+                            class SubParams(BaseModel):
+                                model_config = ConfigDict(extra='allow')
+                            sub_obj = SubParams.model_validate(v)
+                            for sk, sv in v.items(): setattr(sub_obj, sk, sv)
+                            setattr(self, k, sub_obj)
+
                 def model_dump(self, **kwargs): return self._dict
                 def get_index(self):
                     for v in self._dict.values():
@@ -302,15 +385,15 @@ try:
                         thinking=parsed_data.get('thinking'),
                         evaluation_previous_goal=parsed_data.get('evaluation_previous_goal'),
                         memory=parsed_data.get('memory'),
-                        next_goal=parsed_data.get('next_goal'),
-                        action=[]
+                        next_goal=parsed_data.get('next_goal')
                     )
                     action_list = []
                     for action_dict in parsed_data.get('action', []):
                         action_list.append(_ActionWrapper(action_dict))
                     object.__setattr__(agent_output, 'action', action_list)
+                    logger.info(f"✅ [解析成功] (TokenCost) 构造了 {len(action_list)} 个动作")
                 except Exception as e:
-                    logger.error(f"🔧 Failed to create AgentOutput: {e}")
+                    logger.error(f"🔧 [错误] 创建 AgentOutput 失败: {e}")
 
             class _ResponseWrapper:
                 def __init__(self, orig, completion_obj):
@@ -339,9 +422,9 @@ try:
         return llm
     
     TokenCost.register_llm = _patched_register_llm
-    logger.info("✅ Successfully patched TokenCost.register_llm")
+    logger.info("✅ [补丁] 成功修补 TokenCost.register_llm")
 except Exception as e:
-    logger.error(f"❌ Failed to patch TokenCost: {e}")
+    logger.error(f"❌ [错误] 修补 TokenCost 失败: {e}")
 
 # Patch BrowserSession.connect (Windows CDP fix)
 try:
@@ -382,9 +465,9 @@ try:
         return await _original_connect(self, cdp_url=cdp_url)
     
     BrowserSession.connect = _patched_connect
-    logger.info("✅ Successfully patched BrowserSession.connect")
+    logger.info("✅ [补丁] 成功修补 BrowserSession.connect")
 except Exception as e:
-    logger.error(f"❌ Failed to patch BrowserSession.connect: {e}")
+    logger.error(f"❌ [错误] 修补 BrowserSession.connect 失败: {e}")
 
 # Patch ClickElementAction parameters
 try:
@@ -418,9 +501,10 @@ try:
     _original_execute_action = ToolRegistry.execute_action
     
     async def _patched_execute_action(self, action_name: str, params: dict, **kwargs):
+        logger.info(f"🚀 [动作分发] 正在调用: {action_name} 参数: {params}")
         # 自动映射 switch_tab -> switch (强制映射)
         if action_name == 'switch_tab':
-            logger.info(f"🔧 Force aliasing: switch_tab -> switch")
+            logger.info(f"🔧 [别名] 强制映射: switch_tab -> switch")
             action_name = 'switch'
         
         if isinstance(params, int):
@@ -434,6 +518,7 @@ try:
         
         # 针对点击增加延迟，确保 UI 更新 (如弹窗弹出、下拉框展开)
         if action_name in ['click_element', 'click']:
+            logger.info(f"🖱️ [底层执行] 正在点击: 编号={params.get('index')}")
             result = await _original_execute_action(self, action_name, params, **kwargs)
             # 增加延迟到 1.5s，并强制在点击后等待浏览器渲染
             # 尤其是对于 element-plus 等 UI 框架，下拉列表渲染需要时间
@@ -443,9 +528,9 @@ try:
         return await _original_execute_action(self, action_name, params, **kwargs)
         
     ToolRegistry.execute_action = _patched_execute_action
-    logger.info("✅ Successfully patched ToolRegistry.execute_action with alias support")
+    logger.info("✅ [补丁] 成功修补 ToolRegistry.execute_action 并支持别名")
 except Exception as e:
-    logger.error(f"❌ Failed to patch ToolRegistry: {e}")
+    logger.error(f"❌ [错误] 修补 ToolRegistry 失败: {e}")
 
 # Patch ScreenshotWatchdog GLOBALLY to fix timeouts
 try:
@@ -497,7 +582,7 @@ try:
         
         on_ScreenshotEvent._is_patched_global = True
         ScreenshotWatchdog.on_ScreenshotEvent = on_ScreenshotEvent
-        logger.info("✅ Applied Global ScreenshotWatchdog Patch")
+        logger.info("✅ [补丁] 已应用全局 ScreenshotWatchdog 补丁")
 
     # Patch DOMWatchdog
     from browser_use.browser.watchdogs.dom_watchdog import DOMWatchdog
@@ -515,10 +600,10 @@ try:
                 
         _capture_clean_screenshot._is_patched_global = True
         DOMWatchdog._capture_clean_screenshot = _capture_clean_screenshot
-        logger.info("✅ Applied Global DOMWatchdog Patch")
+        logger.info("✅ [补丁] 已应用全局 DOMWatchdog 补丁")
 
 except Exception as e:
-    logger.error(f"❌ Failed to apply Global Watchdog patches: {e}")
+    logger.error(f"❌ [错误] 应用全局 Watchdog 补丁失败: {e}")
 
 # Patch Agent verdict
 try:
@@ -782,7 +867,7 @@ class BaseBrowserAgent:
 
         @controller.action('mark_task_complete')
         async def mark_task_complete(task_id: int):
-            logger.info(f"✅ Explicitly marking task {task_id} as completed")
+            logger.info(f"✅ [任务更新] 明确标记任务 {task_id} 为完成")
             if callback:
                 try:
                     data = {'task_id': int(task_id), 'status': 'completed'}
@@ -834,7 +919,7 @@ class BaseBrowserAgent:
         try:
              # 在中文标点前加空格，避免它们成为 URL 的一部分
              final_task = re.sub(r'(https?://[^\s\u4e00-\u9fa5]+?)(?=[，；。、！])', r'\1 ', final_task)
-             logger.info(f"🔧 Optimized task description for URL extraction")
+             logger.info(f"🔧 [优化] 已优化任务描述中的 URL 提取路径")
         except:
              pass
 
@@ -907,8 +992,10 @@ class BaseBrowserAgent:
                         log_content = f"\n[Step {i+1}]\n执行: {action_str}\n"
 
                         if callback:
-                            if asyncio.iscoroutinefunction(callback): await callback({'type': 'log', 'content': log_content})
-                            else: callback({'type': 'log', 'content': log_content})
+                            # 为前端展示添加分割线
+                            display_log = f"\n{'='*20} 步骤 {i+1} {'='*20}{log_content}"
+                            if asyncio.iscoroutinefunction(callback): await callback({'type': 'log', 'content': display_log})
+                            else: callback({'type': 'log', 'content': display_log})
 
                         # 关键修复：如果这一步有实际操作但没有调用mark_task_complete，
                         # 且planned_tasks中下一个未标记的任务ID应该被标记
@@ -925,7 +1012,7 @@ class BaseBrowserAgent:
 
                                 if not task_already_marked:
                                     # 自动补充标记这个任务
-                                    logger.warning(f"⚠️ Auto-fixing: Step {i+1} had actions but no mark_task_complete. Auto-marking task {next_expected_task_id} as completed.")
+                                    logger.warning(f"⚠️ [自动修正] 步骤 {i+1} 有操作但未调用 mark_task_complete。自动标记任务 {next_expected_task_id} 为已完成。")
                                     data = {'task_id': int(next_expected_task_id), 'status': 'completed'}
                                     if asyncio.iscoroutinefunction(callback):
                                         await callback(data)
@@ -948,19 +1035,19 @@ class BaseBrowserAgent:
         except KeyboardInterrupt:
             pass
         except Exception as e:
-            logger.error(f"Agent execution error: {e}")
+            logger.error(f"❌ [代理错误] 执行过程中发生异常: {e}")
             raise
 
         # 在任务结束时检查不一致的任务状态
         history = getattr(agent, 'history', [])
         if history:
-            logger.info("🔍 Performing final task status consistency check")
+            logger.info("🔍 [一致性检查] 正在执行最终任务状态检查...")
             # 检查是否有任务执行了但未标记完成
             executed_tasks_info = self._find_executed_tasks(history)
             if executed_tasks_info and executed_tasks_info.get('unmarked_actions'):
-                logger.warning(f"⚠️ Found {executed_tasks_info['executed_actions']} executed actions, but only {len(executed_tasks_info['marked_tasks'])} tasks were explicitly marked complete")
-                logger.warning(f"⚠️ Unmarked actions: {executed_tasks_info['unmarked_actions']}")
-                logger.warning("⚠️ This indicates the AI agent did not follow the 'mark_task_complete' rule properly.")
+                logger.warning(f"⚠️ [警告] 找到了 {executed_tasks_info['executed_actions']} 个已执行操作，但只有 {len(executed_tasks_info['marked_tasks'])} 个任务被显式标记为完成。")
+                logger.warning(f"⚠️ [未标记操作]: {executed_tasks_info['unmarked_actions']}")
+                logger.warning("⚠️ [提示] 这表明 AI 代理未严格遵守 'mark_task_complete' 规则。")
 
         return history
 
